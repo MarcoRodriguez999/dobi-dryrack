@@ -1,8 +1,8 @@
 #include <Arduino.h>
 #include <DHT.h>
 #include <atomic>
-#include <climits>
 #include <esp_crt_bundle.h>
+#include <esp_timer.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <mqtt_client.h>
@@ -27,39 +27,33 @@
 #ifndef DOBI_MQTT_PASSWORD
 #define DOBI_MQTT_PASSWORD DOBI_PROVISION_KEY
 #endif
-#ifndef LDR_BRIGHT_LEVEL
-#define LDR_BRIGHT_LEVEL LOW
-#endif
 
 constexpr int DHT_PIN = 4;
-constexpr int LDR_PIN = 34;
 constexpr uint32_t SAMPLE_MS = 5000;
 constexpr uint32_t HEARTBEAT_MS = 30000;
 constexpr uint32_t RETRY_MS = 5000;
 constexpr uint32_t ACTION_POLL_MS = 5000;
-constexpr float MIN_DRYING_RATE = 0.05f;
 constexpr std::string_view MQTT_URL = DOBI_MQTT_URL;
 constexpr bool USE_MQTT = !MQTT_URL.empty();
 constexpr bool MQTT_TLS = MQTT_URL.starts_with("mqtts://");
 
-static_assert(LDR_BRIGHT_LEVEL == LOW || LDR_BRIGHT_LEVEL == HIGH, "LDR_BRIGHT_LEVEL debe ser LOW o HIGH");
-static_assert(REFERENCE_DRYING_MINUTES > 0 && REFERENCE_DRYING_MINUTES / MIN_DRYING_RATE < INT_MAX);
-
 enum class Cycle { Idle, Drying, ReviewDue };
+enum class LaundryCommand { Wet, Dry, Review };
 
 struct Sample {
   float temperature = 0;
   float humidity = 0;
-  bool lightDetected = false;
   bool sensorOk = false;
   Cycle cycle = Cycle::Idle;
-  int minutesRemaining = -1;
+  long cycleId = 0;
+  uint32_t cycleElapsedSeconds = 0;
   long appliedActionId = 0;
 };
 
 struct LaundryAction {
   long id;
-  bool wet;
+  LaundryCommand command;
+  long cycleId;
 };
 
 DHT dht(DHT_PIN, DHT11);
@@ -81,33 +75,30 @@ static_assert(validOrigin("https://dobi.guru/", "https://"));
 static_assert(!validOrigin("https://dobi.guru/api", "https://"));
 static_assert(!validOrigin("mqtts://user@broker:8883", "mqtts://"));
 
-constexpr Cycle cycleForAction(Cycle cycle, bool wet) {
-  if (!wet) return Cycle::Idle;
+constexpr Cycle cycleForAction(Cycle cycle, LaundryCommand command) {
+  if (command == LaundryCommand::Dry) return Cycle::Idle;
+  if (command == LaundryCommand::Review) return cycle == Cycle::Idle ? Cycle::Idle : Cycle::ReviewDue;
   return cycle == Cycle::Idle ? Cycle::Drying : cycle;
 }
 
-static_assert(cycleForAction(Cycle::Idle, true) == Cycle::Drying);
-static_assert(cycleForAction(Cycle::Drying, true) == Cycle::Drying);
-static_assert(cycleForAction(Cycle::ReviewDue, true) == Cycle::ReviewDue);
-static_assert(cycleForAction(Cycle::ReviewDue, false) == Cycle::Idle);
+static_assert(cycleForAction(Cycle::Idle, LaundryCommand::Wet) == Cycle::Drying);
+static_assert(cycleForAction(Cycle::Drying, LaundryCommand::Wet) == Cycle::Drying);
+static_assert(cycleForAction(Cycle::ReviewDue, LaundryCommand::Wet) == Cycle::ReviewDue);
+static_assert(cycleForAction(Cycle::ReviewDue, LaundryCommand::Dry) == Cycle::Idle);
+static_assert(cycleForAction(Cycle::Idle, LaundryCommand::Review) == Cycle::Idle);
+static_assert(cycleForAction(Cycle::Drying, LaundryCommand::Review) == Cycle::ReviewDue);
+static_assert(cycleForAction(Cycle::ReviewDue, LaundryCommand::Review) == Cycle::ReviewDue);
 
-constexpr float remainingAfter(float remaining, float rate, uint32_t elapsedMs) {
-  const float updated = remaining - rate * (elapsedMs / 60000.0f);
-  return updated > 0 ? updated : 0;
+constexpr bool matchesCycle(long activeCycleId, long requestedCycleId) {
+  return requestedCycleId > 0 && requestedCycleId == activeCycleId;
 }
 
-static_assert(remainingAfter(180, 1, 60000) == 179);
-static_assert(remainingAfter(180, 0, 60000) == 180);
-static_assert(remainingAfter(1, 2, 60000) == 0);
+static_assert(matchesCycle(42, 42));
+static_assert(!matchesCycle(42, 41));
+static_assert(!matchesCycle(0, 0));
 
-float dryingRate(const Sample& sample) {
-  const float saturationKpa = 0.6108f * expf(17.27f * sample.temperature / (sample.temperature + 237.3f));
-  const float deficitKpa = saturationKpa * (1.0f - sample.humidity / 100.0f);
-  // shortcut: the LDR threshold approximates solar heating, calibrate with actual loads.
-  return (deficitKpa / 1.584f) * (sample.lightDetected ? 1.4f : 0.6f);
-}
-
-void addMetric(JsonArray metrics, const char* name, float value, const char* unit) {
+template <typename T>
+void addMetric(JsonArray metrics, const char* name, T value, const char* unit) {
   JsonObject metric = metrics.add<JsonObject>();
   metric["name"] = name;
   metric["value"] = value;
@@ -122,10 +113,9 @@ JsonDocument telemetry(const Sample& sample) {
     addMetric(metrics, "temperature", sample.temperature, "C");
     addMetric(metrics, "humidity", sample.humidity, "%");
   }
-  addMetric(metrics, "light_detected", sample.lightDetected, "boolean");
-  addMetric(metrics, "light_percent", sample.lightDetected ? 100 : 0, "%");
   addMetric(metrics, "cycle_active", sample.cycle != Cycle::Idle, "boolean");
-  addMetric(metrics, "drying_minutes_remaining", sample.minutesRemaining, "min");
+  addMetric(metrics, "cycle_id", sample.cycleId, "id");
+  addMetric(metrics, "cycle_elapsed_s", sample.cycleElapsedSeconds, "s");
   addMetric(metrics, "review_due", sample.cycle == Cycle::ReviewDue, "boolean");
   return body;
 }
@@ -201,27 +191,34 @@ void pollAction(const String& path) {
   const JsonVariantConst state = action["parameters"]["state"];
   const bool wet = state == "wet";
   const bool dry = state == "dry";
-  const bool supported = action["action_type"] == "set_laundry_state";
+  const bool setState = action["action_type"] == "set_laundry_state";
+  const bool review = action["action_type"] == "mark_laundry_for_review";
+  const JsonVariantConst cycleId = action["parameters"]["cycle_id"];
+  const long requestedCycleId = cycleId | 0L;
   const char* requestedState = wet ? "wet" : (dry ? "dry" : "invalido");
+  const char* actionType = review ? "mark_laundry_for_review" : (setState ? "set_laundry_state" : "no_admitido");
   Serial.printf("DOBI HTTPS RX accion id=%ld tipo=%s state=%s\n",
-                id, supported ? "set_laundry_state" : "no_admitido", requestedState);
+                id, actionType, review ? "review_due" : requestedState);
 
   const char* error = nullptr;
-  if (!supported) error = "Accion no admitida";
-  else if (!wet && !dry) error = "state debe ser wet o dry";
-  else {
-    Sample latest;
-    if (!xQueuePeek(samples, &latest, 0) || latest.appliedActionId != id) {
-      const LaundryAction command{id, wet};
-      xQueueOverwrite(laundryActions, &command);
-      return;
-    }
+  Sample latest;
+  if (!setState && !review) error = "Accion no admitida";
+  else if (setState && !wet && !dry) error = "state debe ser wet o dry";
+  else if (review && (!cycleId.is<long>() || requestedCycleId <= 0)) error = "cycle_id debe ser un entero positivo";
+  else if (!xQueuePeek(samples, &latest, 0)) return;
+  else if (review && !matchesCycle(latest.cycleId, requestedCycleId)) error = "cycle_id no coincide con la tanda activa";
+  else if (latest.appliedActionId != id) {
+    const auto command = review ? LaundryCommand::Review : (wet ? LaundryCommand::Wet : LaundryCommand::Dry);
+    const LaundryAction queued{id, command, requestedCycleId};
+    xQueueOverwrite(laundryActions, &queued);
+    return;
   }
 
   JsonDocument reply;
   const char* status = error ? "failed" : "completed";
   reply["status"] = status;
   if (error) reply["error_message"] = error;
+  else if (review) reply["result"]["cycle_id"] = requestedCycleId;
   else reply["result"]["state"] = requestedState;
   const bool sent = requestDobi(DOBI_PROVISION_KEY, path + "/" + String(id) + "/result", &reply, nullptr, DOBI_API_URL);
   Serial.printf("DOBI HTTPS TX resultado accion id=%ld status=%s %s (%s)\n",
@@ -267,7 +264,7 @@ void dobiTask(void*) {
       const uint32_t elapsed = millis() - lastAttempt;
       if (telemetryReady && elapsed >= RETRY_MS && xQueuePeek(samples, &latest, 0) &&
           (!sentOk || elapsed >= HEARTBEAT_MS || latest.cycle != sent.cycle ||
-           latest.sensorOk != sent.sensorOk || latest.lightDetected != sent.lightDetected)) {
+           latest.cycleId != sent.cycleId || latest.sensorOk != sent.sensorOk)) {
         if constexpr (USE_MQTT) {
           if (!mqtt) mqtt = startMqtt();
         }
@@ -299,7 +296,6 @@ void dobiTask(void*) {
 void setup() {
   Serial.begin(115200);
   dht.begin();
-  pinMode(LDR_PIN, INPUT);
 
   if (!WIFI_SSID[0] || !validDeviceId(DOBI_DEVICE_ID) || !DOBI_PROVISION_KEY[0]) {
     Serial.println("Configura Wi-Fi, ID y clave en dryrack_config.h. Lecturas locales activas.");
@@ -316,8 +312,7 @@ void setup() {
 void loop() {
   static Sample sample;
   static uint32_t lastRead = 0;
-  static float remaining = 0;
-  static float previousRate = 0;
+  static int64_t cycleStartedUs = 0;
   const uint32_t now = millis();
   const uint32_t elapsed = now - lastRead;
 
@@ -328,33 +323,22 @@ void loop() {
     sample.sensorOk = sample.temperature >= 0 && sample.temperature <= 50 &&
                       sample.humidity > 0 && sample.humidity <= 100;
 
-    const int ldrLevel = digitalRead(LDR_PIN);
-    sample.lightDetected = ldrLevel == LDR_BRIGHT_LEVEL;
-
-    float rate = sample.sensorOk ? dryingRate(sample) : 0;
-    if (rate < MIN_DRYING_RATE) rate = 0;
-    if (sample.cycle == Cycle::Drying && sample.sensorOk) {
-      remaining = remainingAfter(remaining, previousRate, elapsed);
-      if (remaining == 0) sample.cycle = Cycle::ReviewDue;
-    }
-
+    const int64_t nowUs = esp_timer_get_time();
     LaundryAction action;
-    if (laundryActions && xQueueReceive(laundryActions, &action, 0) == pdPASS) {
-      const Cycle next = cycleForAction(sample.cycle, action.wet);
-      if (next != sample.cycle) {
-        remaining = action.wet ? REFERENCE_DRYING_MINUTES : 0;
-        sample.cycle = next;
+    if (laundryActions && xQueueReceive(laundryActions, &action, 0) == pdPASS &&
+        (action.command != LaundryCommand::Review || matchesCycle(sample.cycleId, action.cycleId))) {
+      const Cycle next = cycleForAction(sample.cycle, action.command);
+      if (sample.cycle == Cycle::Idle && next == Cycle::Drying) {
+        sample.cycleId = action.id;
+        cycleStartedUs = nowUs;
       }
+      if (next == Cycle::Idle) sample.cycleId = 0;
+      sample.cycle = next;
       sample.appliedActionId = action.id;
-      Serial.printf("DOBI accion aplicada id=%ld state=%s\n", action.id, action.wet ? "wet" : "dry");
+      Serial.printf("DOBI accion aplicada id=%ld ciclo=%ld\n", action.id, sample.cycleId);
     }
 
-    previousRate = rate;
-    sample.minutesRemaining = -1;
-    if (sample.cycle == Cycle::ReviewDue) sample.minutesRemaining = 0;
-    else if (sample.cycle == Cycle::Drying && rate > 0) {
-      sample.minutesRemaining = static_cast<int>(ceilf(remaining / rate));
-    }
+    sample.cycleElapsedSeconds = sample.cycleId > 0 ? static_cast<uint32_t>((nowUs - cycleStartedUs) / 1000000) : 0;
 
     if (samples) xQueueOverwrite(samples, &sample);
     const char* mqttStatus = "";
@@ -362,14 +346,10 @@ void loop() {
     char reading[48] = "DHT11 sin lectura valida";
     if (sample.sensorOk) snprintf(reading, sizeof(reading), "%.1f C | %.1f %% HR", sample.temperature, sample.humidity);
     const char* cycleStatus = "Sin tanda activa";
-    char estimate[48];
     if (sample.cycle == Cycle::ReviewDue) cycleStatus = "Hora de revisar la ropa";
-    else if (sample.minutesRemaining >= 0) {
-      snprintf(estimate, sizeof(estimate), "Revision estimada en %d min", sample.minutesRemaining);
-      cycleStatus = estimate;
-    } else if (sample.cycle == Cycle::Drying) cycleStatus = "Sin estimacion disponible";
-    Serial.printf("%s%s | LDR %s (DO %s) | %s\n", mqttStatus, reading,
-                  sample.lightDetected ? "luz" : "oscuridad", ldrLevel == HIGH ? "HIGH" : "LOW", cycleStatus);
+    else if (sample.cycle == Cycle::Drying) cycleStatus = "Tanda en curso";
+    Serial.printf("%s%s | %s (%lu s)\n", mqttStatus, reading,
+                  cycleStatus, static_cast<unsigned long>(sample.cycleElapsedSeconds));
   }
   delay(50);
 }

@@ -10,9 +10,3 @@ constexpr char DOBI_PROVISION_KEY[] = "";
 #define DOBI_MQTT_URL ""
 #define DOBI_MQTT_USERNAME DOBI_DEVICE_ID
 #define DOBI_MQTT_PASSWORD DOBI_PROVISION_KEY
-
-// Cambia a HIGH si el monitor muestra oscuridad al iluminar el LDR.
-#define LDR_BRIGHT_LEVEL LOW
-
-// Minutos de referencia a 25 C y 50 % de humedad antes de aplicar el factor de luz.
-constexpr float REFERENCE_DRYING_MINUTES = 180.0f;
